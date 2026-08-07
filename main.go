@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"math/big"
@@ -51,12 +52,14 @@ func randomInCIDR(cidr string) (string, error) {
 	if hostBits <= 0 {
 		return ipnet.IP.String(), nil
 	}
-	// 随机生成一个主机部分
+	// 随机生成一个主机部分。用 big.Int 做移位，避免 hostBits≥62 时 int64 溢出
 	var host int64
 	if hostBits >= 62 {
 		host = 1
 	} else {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(1)<<uint(hostBits)-1))
+		maxHost := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
+		maxHost.Sub(maxHost, big.NewInt(1))
+		n, err := rand.Int(rand.Reader, maxHost)
 		if err != nil {
 			return "", err
 		}
@@ -73,10 +76,53 @@ func randomInCIDR(cidr string) (string, error) {
 	return ip.String(), nil
 }
 
+// listCIDR 列出网段内的 IP，最多 limit 个（limit<=0 表示全部）
+func listCIDR(cidrStr string, limit int) ([]string, error) {
+	_, ipnet, err := net.ParseCIDR(cidrStr)
+	if err != nil {
+		return nil, err
+	}
+	ones, bits := ipnet.Mask.Size()
+	// 先把网络地址转成 big.Int
+	ip := ipnet.IP.To4()
+	if ip == nil {
+		ip = ipnet.IP.To16()
+	}
+	start := new(big.Int)
+	start.SetBytes(ip)
+	end := new(big.Int)
+	end.SetBytes(ip)
+	// 加上主机部分位宽
+	hostBits := bits - ones
+	size := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
+	end.Add(end, size).Sub(end, big.NewInt(1))
+
+	var out []string
+	cur := new(big.Int).Set(start)
+	// 用 4 或 16 字节长度还原成 IP
+	width := len(ip)
+	for cur.Cmp(end) <= 0 {
+		b := cur.Bytes()
+		if len(b) < width {
+			pad := make([]byte, width-len(b))
+			b = append(pad, b...)
+		}
+		out = append(out, net.IP(b).String())
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		cur.Add(cur, big.NewInt(1))
+	}
+	return out, nil
+}
+
 func main() {
 	cidr := flag.String("net", "", "额外要判断的网段，例如 192.168.1.0/24")
 	ver := flag.Bool("v", false, "顺便显示 IP 版本（4 或 6）")
 	gen := flag.String("gen", "", "在某个私网段里随机生成一个 IP，比如 -gen 192.168.0.0/16")
+	list := flag.String("list", "", "列出某个网段内的 IP，比如 -list 192.168.0.0/30")
+	listN := flag.Int("n", 0, "和 -list 配合，最多列出多少个（0 表示全部）")
+	jsonOut := flag.Bool("json", false, "用 JSON 输出（用于 -list 或单 IP 判断）")
 	flag.Parse()
 
 	if *gen != "" {
@@ -86,6 +132,23 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(ip)
+		return
+	}
+
+	if *list != "" {
+		ips, err := listCIDR(*list, *listN)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "网段不对: %v\n", err)
+			os.Exit(1)
+		}
+		if *jsonOut {
+			out, _ := jsonMarshal(ips)
+			fmt.Println(out)
+			return
+		}
+		for _, ip := range ips {
+			fmt.Println(ip)
+		}
 		return
 	}
 
@@ -110,6 +173,11 @@ func main() {
 				continue
 			}
 			in := subnet.Contains(ip)
+			if *jsonOut {
+				out, _ := jsonMarshal(map[string]interface{}{"ip": ipStr, "cidr": cidrStr, "inside": in})
+				fmt.Println(out)
+				continue
+			}
 			if in {
 				fmt.Printf("%s: 落在 %s 内\n", ipStr, cidrStr)
 			} else {
@@ -133,6 +201,11 @@ func main() {
 		if in {
 			tag = "内网/保留地址"
 		}
+		if *jsonOut {
+			out, _ := jsonMarshal(map[string]interface{}{"ip": a, "private": in, "version": ipVersion(ip)})
+			fmt.Println(out)
+			continue
+		}
 		if *ver {
 			fmt.Printf("%s: %s（版本 %d）\n", a, tag, ipVersion(ip))
 		} else {
@@ -148,4 +221,13 @@ func indexSlash(s string) int {
 		}
 	}
 	return -1
+}
+
+// jsonMarshal 统一用缩进输出
+func jsonMarshal(v interface{}) (string, error) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }

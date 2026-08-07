@@ -65,3 +65,31 @@ func TestRandomInCIDR(t *testing.T) {
 		}
 	}
 }
+
+func TestListCIDRSmall(t *testing.T) {
+	// /30 有 4 个地址，全列出来
+	ips, err := listCIDR("192.168.0.0/30", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ips) != 4 {
+		t.Fatalf("/30 应列出 4 个地址，实际 %d: %#v", len(ips), ips)
+	}
+	if ips[0] != "192.168.0.0" || ips[3] != "192.168.0.3" {
+		t.Fatalf("列出顺序不符: %#v", ips)
+	}
+}
+
+func TestListCIDRLimit(t *testing.T) {
+	// 限制只列前 2 个
+	ips, err := listCIDR("10.0.0.0/29", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ips) != 2 {
+		t.Fatalf("限制后应为 2 个，实际 %d", len(ips))
+	}
+	if ips[0] != "10.0.0.0" {
+		t.Fatalf("首个地址应是网络地址: %s", ips[0])
+	}
+}
